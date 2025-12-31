@@ -93,3 +93,13 @@ The save file and all templated data objects are loaded.
 This includes most of the interesting stuff, like duplicant stats, building attributes, and so on.
 Some information is still not parsed, such as the general world map and some specific data for a few of
 the more esoteric game objects.
+
+## Sandbox flag CLI
+
+Use the built-in CLI to inspect whether a save has sandbox enabled.
+
+- Local repo: `node bin/oni-sandbox.js path/to/save.sav`
+- After install: `npx oni-sandbox path/to/save.sav`
+
+Options:
+- `--json` outputs a JSON object with values sourced from the header and game data.

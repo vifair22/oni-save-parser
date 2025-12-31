@@ -1,4 +1,4 @@
-import { isObject } from "util";
+// Avoid Node's util.isObject (removed in modern Node versions)
 
 export interface ParserInstruction {
   type: string;
@@ -6,5 +6,5 @@ export interface ParserInstruction {
 }
 
 export function isMetaInstruction(inst: ParserInstruction): boolean {
-  return isObject(inst) && !!inst.isMeta;
+  return inst != null && typeof inst === "object" && !!(inst as any).isMeta;
 }
