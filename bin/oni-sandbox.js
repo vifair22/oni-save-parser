@@ -24,6 +24,8 @@ function usage() {
       "  --grep=pat             Search keys/strings for 'pat' in selected scopes",
       "  --grep-scope=...       header,gameData (default) or add gameObjects (slow)",
       "  --set=on|off           Force-enable or disable sandbox flags in save",
+      "  --add=E:kg[:piles]     Add kg of element E by cloning existing E debris (e.g. Phosphorite:200000:20)",
+      "  --at=x,y               Drop --add piles on cell x,y (e.g. a dupe's cell) so they're reachable",
       "  --out=path             Output file when using --set (defaults to <name>.sandbox.sav)",
       "  --backup               Write alongside original with .bak and modified .sav",
     ].join("\n")
@@ -126,6 +128,91 @@ function grepObject(obj, pattern, scopes) {
   return hits;
 }
 
+// Find the highest KPrefabID.InstanceID anywhere in the save so new objects get unique ids.
+function maxInstanceId(node, seen) {
+  seen = seen || new WeakSet();
+  if (!node || typeof node !== "object" || node instanceof ArrayBuffer) return 0;
+  if (seen.has(node)) return 0;
+  seen.add(node);
+  let max = 0;
+  if (Array.isArray(node)) {
+    for (const el of node) { const v = maxInstanceId(el, seen); if (v > max) max = v; }
+    return max;
+  }
+  for (const [k, v] of Object.entries(node)) {
+    if (k === "InstanceID" && typeof v === "number" && v > max) max = v;
+    const nv = maxInstanceId(v, seen);
+    if (nv > max) max = nv;
+  }
+  return max;
+}
+
+// Clone an existing loose-debris game object of `elementName` `piles` times, splitting
+// `totalKg` across them. Reuses ONI's own object structure to avoid building one from scratch.
+function addElementPiles(save, elementName, totalKg, piles, at) {
+  const groups = save.gameObjects || [];
+  const group = groups.find(g => g.name === elementName);
+  if (!group || !group.gameObjects || !group.gameObjects.length) {
+    throw new Error(
+      `No existing '${elementName}' debris group in this save to clone from. ` +
+      `Refusing to construct one from scratch (unsafe). Mine/produce a little '${elementName}' first, then re-run.`
+    );
+  }
+  const template = group.gameObjects.find(go =>
+    (go.behaviors || []).some(b => b.name === "PrimaryElement")
+  );
+  if (!template) {
+    throw new Error(`'${elementName}' group has no PrimaryElement object to clone.`);
+  }
+  if (typeof structuredClone !== "function") {
+    throw new Error("structuredClone unavailable (needs Node 17+); cannot deep-clone behaviors safely.");
+  }
+
+  let nextId = maxInstanceId(groups) + 1;
+  const perPile = totalKg / piles;
+  const created = [];
+  for (let i = 0; i < piles; i++) {
+    const clone = structuredClone(template);
+    const kp = (clone.behaviors || []).find(b => b.name === "KPrefabID");
+    if (kp && kp.templateData) kp.templateData.InstanceID = nextId++;
+    const pe = (clone.behaviors || []).find(b => b.name === "PrimaryElement");
+    if (pe && pe.templateData) {
+      pe.templateData.Units = perPile;
+      pe.templateData.diseaseCount = 0;
+      pe.templateData.diseaseID = { hash: 0 };
+    }
+    // Placement. Without --at, keep the template's own cell (only safe if that cell
+    // is itself reachable). With --at=x,y, drop all piles on a chosen accessible cell
+    // (e.g. a duplicant's position). ONI pools same-element debris per cell on load.
+    if (at) {
+      clone.position = { x: at.x, y: at.y, z: template.position.z };
+    }
+    group.gameObjects.push(clone);
+    created.push(clone);
+  }
+  return { elementName, created: created.length, perPile, totalKg };
+}
+
+// Serialize `save` to disk, honoring --out and --backup. Shared by mutation modes.
+function writeMutatedSave(save, file, outArg, doBackup, json, defaultSuffix) {
+  const { writeSaveGame } = require("..");
+  const bytes = writeSaveGame(save);
+  let outPath = outArg;
+  if (!outPath) {
+    const ext = path.extname(file);
+    const base = file.slice(0, file.length - ext.length);
+    outPath = `${base}.${defaultSuffix}${ext || ".sav"}`;
+  }
+  if (doBackup) {
+    const bak = `${file}.bak`;
+    try { fs.copyFileSync(file, bak); } catch (_) {}
+  }
+  fs.writeFileSync(outPath, new Uint8Array(bytes));
+  if (json) console.log(JSON.stringify({ wrote: path.resolve(outPath) }));
+  else console.log(`Wrote: ${path.resolve(outPath)}`);
+  return outPath;
+}
+
 function main(argv) {
   const args = argv.slice(2);
   if (args.length === 0 || args.includes("-h") || args.includes("--help")) {
@@ -184,6 +271,8 @@ function main(argv) {
   const grepArg = (args.find(a => a.startsWith("--grep=")) || "").split("=")[1];
   const grepScopeArg = (args.find(a => a.startsWith("--grep-scope=")) || "").split("=")[1];
   const setArg = (args.find(a => a.startsWith("--set=")) || "").split("=")[1];
+  // --add=<Element>:<totalKg>[:<piles>]  (clones an existing in-save debris object of that element)
+  const addArg = (args.find(a => a.startsWith("--add=")) || "").split("=").slice(1).join("=");
   const outArg = (args.find(a => a.startsWith("--out=")) || "").split("=")[1];
   const doBackup = args.includes("--backup");
   if (dumpArg) {
@@ -281,6 +370,49 @@ function main(argv) {
       fs.writeFileSync(outPath, new Uint8Array(bytes));
       if (!json) console.log(`Wrote: ${path.resolve(outPath)}`);
       if (json) console.log(JSON.stringify({ wrote: path.resolve(outPath) }));
+    } catch (e) {
+      console.error("Failed to write modified save:", String((e && e.message) || e));
+      process.exit(1);
+    }
+  }
+
+  // Add-element mode: clone existing debris to inject more of an element.
+  // --add=<Element>:<totalKg>[:<piles>]  e.g. --add=Phosphorite:200000:20
+  if (addArg) {
+    const parts = addArg.split(":");
+    const elementName = parts[0];
+    const totalKg = Number(parts[1]);
+    const piles = parts.length >= 3 ? Math.max(1, Math.floor(Number(parts[2]))) : 1;
+    if (!elementName || !isFinite(totalKg) || totalKg <= 0) {
+      console.error("Error: --add expects <Element>:<totalKg>[:<piles>], e.g. --add=Phosphorite:200000:20");
+      process.exit(2);
+    }
+    // Optional placement: --at=x,y drops all piles on a chosen accessible cell.
+    const atArg = (args.find(a => a.startsWith("--at=")) || "").split("=")[1];
+    let at;
+    if (atArg) {
+      const xy = atArg.split(",").map(Number);
+      if (xy.length !== 2 || !isFinite(xy[0]) || !isFinite(xy[1])) {
+        console.error("Error: --at expects x,y (e.g. --at=139,211)");
+        process.exit(2);
+      }
+      at = { x: xy[0], y: xy[1] };
+    }
+    let result;
+    try {
+      result = addElementPiles(save, elementName, totalKg, piles, at);
+    } catch (e) {
+      console.error("Failed to add element:", String((e && e.message) || e));
+      process.exit(1);
+    }
+    try {
+      const outPath = writeMutatedSave(save, file, outArg, doBackup, json, `add-${elementName}`);
+      if (!json) {
+        console.log(
+          `Added ${(result.totalKg / 1000).toFixed(1)} t of ${result.elementName} ` +
+          `as ${result.created} pile(s) of ${(result.perPile / 1000).toFixed(2)} t each.`
+        );
+      }
     } catch (e) {
       console.error("Failed to write modified save:", String((e && e.message) || e));
       process.exit(1);
